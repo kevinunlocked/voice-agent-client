@@ -1,0 +1,186 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>AI Voice Agent — Demo Client</title>
+  <script src="https://unpkg.com/wavesurfer.js"></script>
+  <style>
+    body{font-family:system-ui,Segoe UI,Arial;padding:18px; max-width:900px;margin:auto}
+    .controls { margin-bottom: 12px; }
+    button{padding:8px 12px;margin-right:8px}
+    #meter{width:320px;height:12px;background:#eee;border-radius:6px;overflow:hidden;margin-top:8px}
+    #meterFill{height:100%;width:0%;background:linear-gradient(90deg,#4caf50,#8bc34a)}
+    #log{white-space:pre-wrap;height:160px;overflow:auto;border:1px solid #ddd;padding:8px;margin-top:12px}
+    #wave { margin-top:12px; }
+  </style>
+</head>
+<body>
+  <h2>AI Voice Agent — Browser Demo</h2>
+
+  <div class="controls">
+    <button id="startBtn">Start</button>
+    <button id="stopBtn" disabled>Stop</button>
+    <span id="status">idle</span>
+  </div>
+
+  <div id="meter"><div id="meterFill"></div></div>
+  <div id="wave"></div>
+
+  <h4>Logs</h4>
+  <div id="log"></div>
+
+<script>
+/*
+  CONFIG — change RELAY_WS to your relay endpoint.
+  For local relay: ws://localhost:3000/ws
+  If you expose relay over ngrok/https, use wss://<ngrok-id>.ngrok.io/ws
+*/
+const RELAY_WS = "ws://localhost:3000/ws";
+const SESSION_ID = "demo-session-1";
+
+/* VAD / mic settings */
+const CHUNK_MS = 600;      // MediaRecorder chunk interval
+const SPEAK_THRESHOLD = 0.01;
+const VOICE_TIMEOUT = 700; // ms silence to flush
+
+let ws, mediaRecorder, audioContext, analyser, wavesurfer;
+let playingTTS = false, lastVoiceTime = 0;
+const logEl = document.getElementById('log');
+function log(...s){ logEl.textContent += s.join(' ') + '\n'; logEl.scrollTop = logEl.scrollHeight; console.log(...s); }
+
+document.getElementById('startBtn').onclick = async () => {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    const src = audioContext.createMediaStreamSource(stream);
+    analyser = audioContext.createAnalyser();
+    analyser.fftSize = 2048;
+    src.connect(analyser);
+
+    wavesurfer = WaveSurfer.create({
+      container: '#wave',
+      waveColor: '#99c',
+      progressColor: '#36f',
+      height: 80,
+      interact: false,
+      hideScrollbar: true
+    });
+
+    startWebSocket();
+    startRecording(stream);
+
+    document.getElementById('startBtn').disabled = true;
+    document.getElementById('stopBtn').disabled = false;
+    document.getElementById('status').innerText = 'listening';
+    updateMeter();
+  } catch (err) {
+    alert('Microphone access required: ' + err.message);
+  }
+};
+
+document.getElementById('stopBtn').onclick = () => {
+  stopRecording();
+  if (ws && ws.readyState === WebSocket.OPEN) ws.close();
+  if (audioContext) audioContext.close();
+  document.getElementById('startBtn').disabled = false;
+  document.getElementById('stopBtn').disabled = true;
+  document.getElementById('status').innerText = 'stopped';
+};
+
+function startWebSocket(){
+  ws = new WebSocket(RELAY_WS);
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => {
+    log('WebSocket connected');
+    ws.send(JSON.stringify({ type:'start', sessionId: SESSION_ID }));
+  };
+  ws.onmessage = async (ev) => {
+    if (typeof ev.data === 'string') {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'log') log('[srv] ' + msg.msg);
+        if (msg.type === 'status') document.getElementById('status').innerText = msg.msg;
+      } catch(e){ /* not JSON */ }
+    } else {
+      // binary TTS audio
+      const arr = await ev.data.arrayBuffer();
+      playTTS(arr);
+    }
+  };
+  ws.onclose = () => log('WebSocket closed');
+  ws.onerror = (e) => log('WebSocket error: ' + e);
+}
+
+function startRecording(stream){
+  const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : 'audio/webm';
+  mediaRecorder = new MediaRecorder(stream, { mimeType: mime });
+
+  mediaRecorder.ondataavailable = async (e) => {
+    if (e.data && e.data.size > 0 && ws && ws.readyState === WebSocket.OPEN) {
+      // send a small JSON header then binary chunk
+      ws.send(JSON.stringify({ type:'chunk-meta', sessionId: SESSION_ID, ts: Date.now(), mime }));
+      ws.send(await e.data.arrayBuffer());
+    }
+  };
+
+  mediaRecorder.start(CHUNK_MS);
+  log('Recording started (chunk ' + CHUNK_MS + 'ms)');
+}
+
+function stopRecording(){
+  if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+  if (window._raf) cancelAnimationFrame(window._raf);
+  log('Recording stopped');
+}
+
+function updateMeter(){
+  const buffer = new Float32Array(analyser.fftSize);
+  analyser.getFloatTimeDomainData(buffer);
+  let sum = 0;
+  for (let i=0;i<buffer.length;i++) sum += buffer[i]*buffer[i];
+  const rms = Math.sqrt(sum / buffer.length);
+  const pct = Math.min(1, rms / 0.1);
+  document.getElementById('meterFill').style.width = (pct*100) + '%';
+
+  if (rms > SPEAK_THRESHOLD) {
+    lastVoiceTime = Date.now();
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type:'user_speaking', sessionId: SESSION_ID }));
+      if (playingTTS) {
+        wavesurfer.stop();
+        playingTTS = false;
+        log('Locally interrupted TTS because user started speaking');
+      }
+    }
+  } else {
+    if (Date.now() - lastVoiceTime > VOICE_TIMEOUT) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type:'user_stopped', sessionId: SESSION_ID }));
+      }
+    }
+  }
+
+  window._raf = requestAnimationFrame(updateMeter);
+}
+
+async function playTTS(arrayBuffer){
+  try {
+    const blob = new Blob([arrayBuffer], { type: 'audio/mpeg' });
+    const url = URL.createObjectURL(blob);
+    playingTTS = true;
+    wavesurfer.load(url);
+    wavesurfer.on('ready', () => {
+      wavesurfer.play();
+      log('Playing TTS audio');
+    });
+    wavesurfer.on('finish', () => {
+      playingTTS = false;
+      URL.revokeObjectURL(url);
+    });
+  } catch (e) {
+    log('TTS playback error: ' + e.message);
+  }
+}
+</script>
+</body>
+</html>
