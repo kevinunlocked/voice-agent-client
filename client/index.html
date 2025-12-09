@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>AI Voice Agent</title>
+  <style>
+    body { font-family: sans-serif; text-align: center; margin: 0; padding: 20px; }
+    #wave { width: 100%; height: 120px; background: #111; }
+    #status { margin-top: 20px; font-size: 18px; }
+    button { padding: 12px 18px; font-size: 16px; }
+  </style>
+</head>
+<body>
+  <h2>AI Voice Agent (Browser Demo)</h2>
+  <canvas id="wave"></canvas><br><br>
+  <button id="callBtn">Start Conversation</button>
+  <div id="status">Idle</div>
+
+  <script>
+    const button = document.getElementById('callBtn');
+    const statusLabel = document.getElementById('status');
+    const waveCanvas = document.getElementById('wave');
+    const ctx = waveCanvas.getContext('2d');
+    waveCanvas.width = window.innerWidth - 40;
+
+    let mediaStream, ws, audioCtx, processor;
+
+    async function startCall() {
+      statusLabel.innerText = "Connecting…";
+
+      ws = new WebSocket("ws://localhost:3001"); // Relay server
+
+      ws.onopen = async () => {
+        statusLabel.innerText = "Streaming Audio…";
+        mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        audioCtx = new AudioContext();
+        const src = audioCtx.createMediaStreamSource(mediaStream);
+        processor = audioCtx.createScriptProcessor(2048, 1, 1);
+
+        src.connect(processor);
+        processor.connect(audioCtx.destination);
+
+        processor.onaudioprocess = (event) => {
+          const input = event.inputBuffer.getChannelData(0);
+          ws.send(input.buffer);
+          drawWave(input);
+        };
+      };
+
+      ws.onmessage = (msg) => {
+        statusLabel.innerText = "AI Speaking…";
+        const audioData = msg.data;
+        playAudio(audioData);
+      };
+    }
+
+    function drawWave(data) {
+      ctx.fillStyle = "#111";
+      ctx.fillRect(0, 0, waveCanvas.width, waveCanvas.height);
+      ctx.beginPath();
+      ctx.strokeStyle = "#0f0";
+      const slice = waveCanvas.width / data.length;
+      data.forEach((v, i) => {
+        const y = (1 - v) * waveCanvas.height / 2;
+        ctx.lineTo(i * slice, y);
+      });
+      ctx.stroke();
+    }
+
+    function playAudio(data) {
+      audioCtx.decodeAudioData(data.slice(0))
+        .then(buffer => {
+          const src = audioCtx.createBufferSource();
+          src.buffer = buffer;
+          src.connect(audioCtx.destination);
+          src.start();
+        });
+    }
+
+    button.onclick = startCall;
+  </script>
+</body>
+</html>
